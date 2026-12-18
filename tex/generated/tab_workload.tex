@@ -1,0 +1,14 @@
+\begin{tabular}{llrr}
+\toprule
+Tensor & Shape & Params (M) & MXFP4 (MB) \\
+\midrule
+Q projection & $d\times H_q d_h$ & 268.44 & 142.6 \\
+K,V projections & $2\,d\times H_{kv} d_h$ & 33.55 & 17.8 \\
+O projection & $H_q d_h\times d$ & 268.44 & 142.6 \\
+FFN (gate, up, down) & $3\,d\times d_{ff}$ & 2{,}617.25 & 1{,}390.4 \\
+\textbf{Per layer} &  & 3{,}187.67 & 1{,}693.5 \\
+\textbf{All 126 layers} &  & 401{,}646.55 & 213{,}374.7 \\
+Embedding + LM head & $2\,V\times d$ & 4{,}202.69 & 2{,}232.7 \\
+\textbf{Total} &  & 405{,}853.39 & 215{,}615.7 \\
+\bottomrule
+\end{tabular}

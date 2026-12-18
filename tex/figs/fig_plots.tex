@@ -1,0 +1,53 @@
+% Performance plots from model/hbf_model.py
+\begin{tikzpicture}
+\begin{groupplot}[
+  group style={group size=2 by 2, horizontal sep=2.0cm, vertical sep=2.1cm},
+  width=0.47\textwidth, height=5.4cm,
+  grid=major, grid style={black!10},
+  tick label style={font=\scriptsize}, label style={font=\footnotesize},
+  title style={font=\footnotesize\bfseries},
+  legend style={font=\scriptsize, draw=none, fill=white, fill opacity=0.85, text opacity=1},
+]
+% (a) context sweep
+\nextgroupplot[
+  title={(a) Decode vs.\ context ($B=B_{max}$)},
+  xmode=log, log basis x=2, xlabel={context (K tokens)}, ylabel={tokens/s per chip},
+  xtick={2,4,8,16,32,64,128}, xticklabels={2,4,8,16,32,64,128},
+  axis y line*=left, ymin=0, legend pos=north east]
+\addplot[thick, color=bigc!70!black, mark=*] table[x=ctx, y=tpschip] {generated/dat_ctx.dat};
+\addlegendentry{tok/s/chip}
+\addplot[thick, dashed, color=hbmc!80!black, mark=square*] table[x=ctx, y expr=\thisrow{tpsuser}*100] {generated/dat_ctx.dat};
+\addlegendentry{tok/s/user $\times$100}
+% (b) batch sweep
+\nextgroupplot[
+  title={(b) Throughput vs.\ interactivity},
+  xlabel={tokens/s per user}, ylabel={tokens/s per chip},
+  ymin=0, xmin=0, xmax=30, legend pos=north west]
+\addplot[thick, color=bigc!70!black, mark=*, nodes near coords, point meta=explicit symbolic,
+  every node near coord/.style={font=\tiny, anchor=east}] table[x=tpsuser, y=tpschip, meta=b] {generated/dat_batch_8k.dat};
+\addlegendentry{8K context}
+\addplot[thick, color=hbmc!80!black, mark=square*] table[x=tpsuser, y=tpschip] {generated/dat_batch_32k.dat};
+\addlegendentry{32K context}
+% (c) TTFT
+\nextgroupplot[
+  title={(c) Time to first token (dedicated prefill)},
+  xmode=log, log basis x=2, ymode=log, xlabel={prompt (K tokens)}, ylabel={seconds},
+  xtick={2,4,8,16,32,64,128}, xticklabels={2,4,8,16,32,64,128}, legend pos=north west]
+\addplot[thick, color=black, mark=*] table[x=s, y=ttft] {generated/dat_ttft.dat};
+\addlegendentry{TTFT}
+\addplot[thick, dashed, color=bigc!70!black] table[x=s, y=tgemm] {generated/dat_ttft.dat};
+\addlegendentry{GEMM (big array)}
+\addplot[thick, dashed, color=attc!70!black] table[x=s, y=tatt] {generated/dat_ttft.dat};
+\addlegendentry{attention (4 arrays)}
+\addplot[thick, dotted, color=red!70!black, mark=triangle*] table[x=s, y=ttftassist] {generated/dat_ttft.dat};
+\addlegendentry{TTFT, FP8 assist}
+% (d) WPB ablation
+\nextgroupplot[
+  title={(d) Weight prefetch buffer size (B=\BD, \CtxD)},
+  xlabel={WPB (MiB)}, ylabel={tokens/s per chip}, ybar, bar width=9pt,
+  symbolic x coords={0,64,128,256,512,1024}, xtick=data, ymin=1000,
+  nodes near coords, every node near coord/.style={font=\tiny},
+  point meta=y, nodes near coords style={/pgf/number format/fixed, /pgf/number format/precision=0}]
+\addplot[fill=sramc, draw=black!60] table[x=wpb, y=tpschip] {generated/dat_wpb.dat};
+\end{groupplot}
+\end{tikzpicture}

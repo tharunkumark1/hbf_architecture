@@ -1,0 +1,11 @@
+\begin{tabular}{lrrrrrrr}
+\toprule
+Big array & PF (MXFP4) & $B^{*}$ & tok/s/user & Prefill tok/s & TTFT 8K (s) & TTFT 32K (s) & mm$^2$ \\
+\midrule
+256$\times$256 & 0.20 & 8 & 3.3 & 9 & 39.5 & 158.0 & 5 \\
+512$\times$512 & 0.79 & 33 & 11.5 & 33 & 10.0 & 39.9 & 19 \\
+512$\times$1024 & 1.57 & 65 & 19.8 & 57 & 5.0 & 20.2 & 37 \\
+\rowcolor{hl} 1024$\times$1024 & 3.15 & 131 & 25.7 & 563 & 2.6 & 10.3 & 75 \\
+2048$\times$1024 & 6.29 & 261 & 25.7 & 563 & 1.4 & 8.4 & 150 \\
+\bottomrule
+\end{tabular}

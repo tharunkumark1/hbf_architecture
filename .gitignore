@@ -1,0 +1,20 @@
+# LaTeX build output (the PDF is produced by GitHub Actions)
+tex/*.aux
+tex/*.log
+tex/*.out
+tex/*.toc
+tex/*.synctex.gz
+tex/*.pdf
+
+# Local-only tooling and generated Word output
+pandoc/
+tex/build_docx/
+*.docx
+*.whl
+
+# Python
+__pycache__/
+*.pyc
+
+# LibreOffice lock files
+.~lock.*#

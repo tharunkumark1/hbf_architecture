@@ -1,0 +1,10 @@
+\begin{tabular}{lrrrrrrr}
+\toprule
+Attn arrays & TF (FP8) & KV TB/s & of HBM & $t_{att}$ ($\mu$s) & tok/s/user & Attn 32K (s) & mm$^2$ \\
+\midrule
+4 $\times$ 64$\times$64 & 49 & 1.5 & 15\% & 699.1 & 8.8 & 128.8 & 3 \\
+4 $\times$ 128$\times$128 & 197 & 6.1 & 61\% & 174.8 & 21.0 & 32.2 & 12 \\
+\rowcolor{hl} 4 $\times$ 256$\times$256 & 786 & 12.3 & 100\% & 106.5 & 25.7 & 8.1 & 48 \\
+4 $\times$ 512$\times$512 & 3{,}146 & 16.4 & 100\% & 106.5 & 25.7 & 2.0 & 191 \\
+\bottomrule
+\end{tabular}

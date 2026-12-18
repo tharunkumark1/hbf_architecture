@@ -1,0 +1,22 @@
+% Software stack and HW/SW split
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize, >=Stealth,
+  lay/.style={draw, rounded corners=2pt, minimum width=#1, minimum height=0.72cm, align=center},
+  lay/.default=10cm,
+]
+\node[lay, fill=gray!8] (app) at (0,7.2) {Serving API (OpenAI-compatible HTTP / gRPC), tokenizer, request router};
+\node[lay, fill=cpuc] (rt) at (0,6.2) {\textbf{Serving runtime} (vLLM-style backend): continuous batching, chunked-prefill scheduler, paged-KV block manager};
+\node[lay=4.9cm, fill=cpuc] (sch) at (-2.55,5.2) {\textbf{Stream planner}: per-model weight-stream program, HBF layout};
+\node[lay=4.9cm, fill=cpuc] (kvm) at (2.55,5.2) {\textbf{KV manager}: page tables in HBM4, eviction / offload};
+\node[lay, fill=cpuc!60] (cmp) at (0,4.2) {Graph compiler: layer fusion, tiling for \BigR$^2$ / \AttR$^2$ arrays, MXFP4 packing, descriptor emission};
+\node[lay, fill=cpuc!60] (lib) at (0,3.2) {Kernel library + user-mode driver (UMD): queues, doorbells, SVA buffers (no copies)};
+\node[lay, fill=cpuc!35] (kmd) at (0,2.2) {Kernel-mode driver (KMD): PCIe-style device over UCIe, IOMMU-SVA (SMMUv3, PASID), MSI-X, CXL HDM};
+\draw[very thick, dashed, red!60] (-5.4,1.65) -- (5.4,1.65) node[right, font=\sffamily\scriptsize, text=red!60]{HW / SW};
+\node[lay, fill=gray!15] (fw) at (0,1.1) {Device firmware (RISC-V mgmt core): boot, HBF wear/refresh, RAS, telemetry, power capping};
+\node[lay=3.2cm, fill=hbfc!40] (h1) at (-3.4,0.0) {HBF ctrl + prefetch engine};
+\node[lay=3.2cm, fill=bigc] (h2) at (0,0.0) {Big + attention arrays};
+\node[lay=3.2cm, fill=hbmc!40] (h3) at (3.4,0.0) {HBM4 ctrl + KV DMA};
+\draw[->, thick] (sch.south) -- (sch.south|-cmp.north);
+\draw[->, thick] (kvm.south) -- (kvm.south|-cmp.north);
+\node[anchor=west, font=\sffamily\scriptsize, align=left] at (5.3,5.2) {emits once per model;\\replayed every step};
+\end{tikzpicture}

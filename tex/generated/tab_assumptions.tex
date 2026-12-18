@@ -1,0 +1,18 @@
+\begin{tabular}{lp{8.4cm}p{3.6cm}}
+\toprule
+Item & Value & Source \\
+\midrule
+Model & Llama-3.1-405B: $L$=126, $d$=16384, $d_{ff}$=53248, $H_q$=128, $H_{kv}$=8, $d_h$=128, $V$=128256 & Meta model card \\
+Weights & MXFP4 (OCP MX v1.0): E2M1 + E8M0 scale / 32 = 4.25 b & OCP MX spec \\
+KV cache & FP8 E4M3, per-head scale; 1 B/element & Requirement \\
+Activations & MXFP8 into arrays; BF16 in SRAM; FP32 accumulate & Design choice \\
+HBF & 4 stacks $\times$ 512 GB, 1.6 TB/s/stack (mid of 0.4--3.0 grades), UCIe host i/f & OCP HBF spec (2026); BW grade assumed \\
+HBF latency & 30 $\mu$s first byte, 16 KiB read granule & Assumed (not published) \\
+HBM4 & 4 stacks $\times$ 36 GB (12-high), 2048-bit, 2.8 TB/s/stack & Micron HBM4 (11 Gb/s/pin) \\
+Sustained efficiency & HBF 90\%, HBM4 90\% & Assumed \\
+Clock / node & 1.5 GHz, TSMC N3 & Assumed \\
+Array efficiency & big 90\% decode / 85\% prefill; attention 70\% prefill & Assumed \\
+HBM reserve & 8 GB for runtime, logits, spill & Assumed \\
+UCIe & UCIe-A x64 module at 32 GT/s = 256 GB/s/dir & UCIe 1.1/2.0 \\
+\bottomrule
+\end{tabular}

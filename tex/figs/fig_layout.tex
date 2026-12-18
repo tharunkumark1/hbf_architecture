@@ -1,0 +1,17 @@
+% Weight layout in HBF: consumption-ordered striping
+\begin{tikzpicture}[font=\sffamily\scriptsize, >=Stealth]
+\foreach \s in {0,1,2,3} {
+  \node[font=\sffamily\footnotesize\bfseries] at (1.6+3.6*\s,3.3) {HBF \s};
+  \foreach \c in {0,...,7} {
+    \draw[fill=hbfc!20] (0.2+3.6*\s+0.4*\c,0) rectangle (0.55+3.6*\s+0.4*\c,3.0);
+  }
+  \foreach \r/\col in {0/bigc, 1/attc, 2/bigc, 3/attc, 4/bigc, 5/attc} {
+    \foreach \c in {0,...,7} {
+      \fill[\col] (0.2+3.6*\s+0.4*\c,2.6-0.45*\r) rectangle (0.55+3.6*\s+0.4*\c,2.95-0.45*\r);
+    }
+  }
+}
+\node[anchor=west, align=left] at (14.6,2.5) {tile $t$, $t{+}4$, \dots\\(stripe across\\stacks, channels)};
+\draw[->, thick] (0,-0.3) -- (14.3,-0.3) node[right]{consumption order (address $\uparrow$)};
+\node[align=left, anchor=north west] at (0,-0.6) {Each 128 KiB stripe unit maps to one channel; tile $i$ of layer $\ell$ sits at $\mathrm{base}+(\ell\cdot n_{tiles}+i)\cdot S_{tile}$, interleaved over 4 stacks $\times$ all channels,\\so a linear descriptor walk keeps every channel busy and needs no address translation in the hot path.};
+\end{tikzpicture}

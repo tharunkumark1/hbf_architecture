@@ -1,0 +1,55 @@
+name: Build PDF
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Regenerate numbers, tables and plots from the model
+        run: python3 model/hbf_model.py
+
+      - name: Install TeX Live
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            texlive-latex-base texlive-latex-recommended texlive-latex-extra \
+            texlive-pictures texlive-fonts-recommended
+
+      - name: Compile hbf_accelerator.tex (two passes for references)
+        working-directory: tex
+        run: |
+          pdflatex -interaction=nonstopmode -halt-on-error hbf_accelerator.tex
+          pdflatex -interaction=nonstopmode -halt-on-error hbf_accelerator.tex
+
+      - name: Upload PDF artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hbf_accelerator
+          path: tex/hbf_accelerator.pdf
+          if-no-files-found: error
+
+      - name: Attach PDF to GitHub release (version tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" tex/hbf_accelerator.pdf \
+            --title "$GITHUB_REF_NAME" --generate-notes || \
+          gh release upload "$GITHUB_REF_NAME" tex/hbf_accelerator.pdf --clobber

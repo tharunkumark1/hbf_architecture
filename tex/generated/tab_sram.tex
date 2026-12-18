@@ -1,0 +1,11 @@
+\begin{tabular}{lrp{7cm}}
+\toprule
+Buffer & MiB & Purpose / sizing rule \\
+\midrule
+Weight prefetch buffer (WPB) & 512 & HBF $\rightarrow$ big array; covers attention phase \\
+Activation SRAM & 32 & $T\le 2B^*$ tokens $\times$ $d_{ff}$ BF16, double-buffered \\
+Attention SRAM (4$\times$) & 16 & KV tile ring, Q, softmax state, partial O \\
+Descriptor / ATC / misc & 3 & Prefetch descriptors, ATC, instruction \\
+\textbf{Total} & 563 &  \\
+\bottomrule
+\end{tabular}

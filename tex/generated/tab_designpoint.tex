@@ -1,0 +1,20 @@
+\begin{tabular}{lrr}
+\toprule
+Per layer ($\mu$s unless noted) & Decode only (B=64) & +23 prefill tok/step \\
+\midrule
+Weight stream $t_W$ (HBF) & 294.0 & 294.0 \\
+Big-array GEMMs $t_{big}$ & 144.1 & 195.9 \\
+Attention $t_{att}$ (HBM4 + attn arrays) & 106.5 & 121.7 \\
+Vector ops + sync $t_{vec}$ & 3.5 & 4.1 \\
+WPB cover $t_{cover}$ & 93.2 & 93.2 \\
+Exposed attention & 13.3 & 28.5 \\
+Compute chain $t_{big}+t_{att}+t_{vec}$ & 254.2 & 321.7 \\
+\textbf{Layer time} & 307.3 & 322.5 \\
+\textbf{Decode step} (ms) & 38.9 & 40.8 \\
+Tokens/s per user & 25.7 & 24.5 \\
+Decode tokens/s per chip & 1{,}644 & 1{,}567 \\
+Prefill tokens/s per chip (absorbed) & 0 & 563 \\
+Big-array utilisation & 47\% & 61\% \\
+Limiter & HBF & HBF \\
+\bottomrule
+\end{tabular}

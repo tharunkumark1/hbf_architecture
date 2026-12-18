@@ -1,0 +1,58 @@
+% Accelerator micro-architecture / datapath
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  >=Stealth,
+  blk/.style={draw, rounded corners=2pt, align=center, minimum height=0.9cm, inner sep=3pt, fill=white},
+  wflow/.style={->, line width=1.4pt, hbfc!75!black},
+  kflow/.style={->, line width=1.4pt, hbmc!75!black},
+  aflow/.style={<->, line width=1.0pt, black!70},
+  cflow/.style={->, densely dashed, thick, black!60},
+]
+% ---- weight path (top) ----
+\node[blk, fill=hbfc!40, minimum width=2.3cm] (hbf) at (0,6) {4$\times$ HBF ctrl\\{\scriptsize UCIe, \HbfBwTot{} TB/s}};
+\node[blk, minimum width=3.0cm] (pfe) at (3.6,6) {Prefetch / stream engine\\{\scriptsize descriptor ring, credit ctl}\\{\scriptsize lead = \LeadTiles{} tiles}};
+\node[blk, fill=sramc, minimum width=3.2cm] (wpb) at (7.6,6) {Weight prefetch buffer\\{\scriptsize \WpbMiB{} MiB, 64 banks, ring}\\{\scriptsize covers \TCoverUs{} $\mu$s}};
+\node[blk, minimum width=2.2cm] (wdec) at (11.3,6) {MXFP4 unpack\\{\scriptsize E2M1 + E8M0}\\{\scriptsize tile loader}};
+
+% ---- big array ----
+\node[blk, fill=bigc, minimum width=4.6cm, minimum height=2.6cm] (big) at (10.2,3.2) {};
+\node[font=\sffamily\bfseries] at (10.2,4.15) {Big systolic array};
+\node[align=center] at (10.2,3.3) {\BigR{} rows (K) $\times$ \BigC{} cols (N)\\weight-stationary, shadow weight regs\\block-scale every 32 rows\\FP32 accumulators at south edge};
+\draw[step=0.25, black!15] (8.05,2.0) grid (12.35,2.3);
+\node[blk, minimum width=2.4cm] (act) at (5.6,3.2) {Activation SRAM\\{\scriptsize 32 MiB, BF16}\\{\scriptsize MXFP8 quantiser}};
+\node[blk, minimum width=2.4cm] (vec) at (5.6,1.2) {Vector / SFU\\{\scriptsize RMSNorm, RoPE, SwiGLU,}\\{\scriptsize residual, softmax-merge}};
+
+% ---- KV path (bottom) ----
+\node[blk, fill=hbmc!40, minimum width=2.3cm] (hbm) at (0,-1.2) {4$\times$ HBM4 ctrl\\{\scriptsize \HbmBwTot{} TB/s}};
+\node[blk, minimum width=2.6cm] (kvd) at (3.6,-1.2) {KV DMA\\{\scriptsize page-table walk,}\\{\scriptsize gather, KV append}};
+\foreach \i in {0,1,2,3} {
+  \node[blk, fill=attc, minimum width=1.55cm, minimum height=1.25cm] (a\i) at (6.9+1.85*\i,-1.2) {Attn \i\\{\scriptsize \AttR$^2$ FP8}\\{\scriptsize 4 MiB}};
+}
+\node[blk, minimum width=2.2cm] (osm) at (14.3,-1.2) {Online softmax\\{\scriptsize max/sum, rescale}};
+
+% ---- control ----
+\node[blk, minimum width=2.4cm, fill=gray!10] (cp) at (0,2.4) {Command processor\\{\scriptsize queues, barriers}\\{\scriptsize RISC-V mgmt core}};
+\node[blk, minimum width=2.4cm, fill=gray!10] (atc) at (0,0.6) {UCIe / CXL port\\{\scriptsize ATC (ATS), MSI-X}\\{\scriptsize doorbells, BARs}};
+
+% flows
+\draw[wflow] (hbf) -- (pfe);
+\draw[wflow] (pfe) -- (wpb);
+\draw[wflow] (wpb) -- (wdec);
+\draw[wflow] (wdec.south) |- ($(big.north east)+(-0.6,0)$) node[pos=0.25, right, font=\sffamily\scriptsize, text=black] {\HbfBytesPerCycle{} B/cyc};
+\draw[aflow] (act) -- node[above, font=\sffamily\scriptsize]{x rows} (big);
+\draw[aflow] (big.south) |- (vec.east);
+\draw[aflow] (act) -- (vec);
+\draw[kflow] (hbm) -- (kvd);
+\draw[kflow] (kvd) -- (a0);
+\draw[->, thick] (a3) -- (osm);
+\draw[aflow] (osm.north) |- ($(vec.south)+(0,-0.3)$) -- (vec.south);
+\draw[->, thick, black!70] (act.west) -- (3.9,3.2) -- (3.9,0.0) -| ($(a0.north)+(-0.3,0)$) node[pos=0.75, left, font=\sffamily\scriptsize]{Q};
+\draw[cflow] (cp.east) -- ++(1.0,0) |- (pfe.west);
+\draw[cflow] (cp.east) -- ++(1.0,0) |- (kvd.west);
+\draw[cflow] (atc) -- (cp);
+
+% legend
+\draw[wflow] (6.0,7.6) -- ++(0.8,0) node[right, text=black]{weights (HBF)};
+\draw[kflow] (9.6,7.6) -- ++(0.8,0) node[right, text=black]{KV cache (HBM4)};
+\draw[cflow] (13.6,7.6) -- ++(0.8,0) node[right, text=black]{control};
+\end{tikzpicture}

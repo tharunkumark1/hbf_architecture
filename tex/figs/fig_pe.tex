@@ -1,0 +1,37 @@
+% MXFP4 x MXFP8 processing element and block-scale segment
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize, >=Stealth,
+  blk/.style={draw, rounded corners=1.5pt, align=center, fill=white, inner sep=2pt},
+]
+% ---------- (a) single PE ----------
+\draw[rounded corners=3pt, fill=bigc!50] (0,0) rectangle (5.6,4.6);
+\node[font=\sffamily\bfseries] at (2.0,4.95) {(a) PE (one W4A8 MAC/cycle)};
+\node[blk, minimum width=1.5cm] (sh) at (1.2,3.4) {shadow $w$\\{\scriptsize 4b E2M1}};
+\node[blk, minimum width=1.5cm] (aw) at (1.2,2.2) {active $w$\\{\scriptsize 4b}};
+\node[blk, minimum width=1.6cm] (mul) at (3.4,2.2) {E2M1$\times$E4M3\\{\scriptsize exact product}};
+\node[blk, minimum width=1.6cm] (add) at (3.4,0.9) {fixed-pt add\\{\scriptsize $\sim$22b}};
+\draw[->, thick] (sh) -- node[left, font=\sffamily\scriptsize]{swap} (aw);
+\draw[->, thick] (aw) -- (mul);
+\draw[->, thick] (-0.6,2.9) node[left]{$a$ (FP8)} -- (2.5,2.9) -- (mul.north west);
+\draw[->, thick] (2.5,2.9) -- (6.2,2.9) node[right]{$a\rightarrow$ east};
+\draw[->, thick] (mul) -- (add);
+\draw[->, thick] (4.9,5.4) node[above]{psum in (north)} -- (4.9,0.9) -- (add.east);
+\draw[->, thick] (add.south) -- (3.4,-0.6) node[below]{psum out (south)};
+\draw[->, thick, hbfc!80!black] (-0.6,3.4) node[left]{$w$ load} -- (sh);
+
+% ---------- (b) block segment ----------
+\begin{scope}[xshift=8.3cm]
+\node[font=\sffamily\bfseries] at (2.4,4.95) {(b) Column segment = one MX block};
+\foreach \j in {0,...,5} { \draw[fill=bigc!50] (1.6,3.6-0.45*\j) rectangle (3.2,3.95-0.45*\j); }
+\node at (2.4,3.775) {\scriptsize PE $k_0$};
+\node at (2.4,3.325) {\scriptsize PE $k_0{+}1$};
+\node at (2.4,1.6) {$\vdots$};
+\node at (2.4,1.075) {\scriptsize PE $k_0{+}31$};
+\draw[decorate, decoration={brace, amplitude=4pt}] (1.45,0.9) -- (1.45,3.95) node[midway, left=5pt, align=right, font=\sffamily\scriptsize]{32 rows share\\$s_w$ (weight)\\and $s_a$ (act.)};
+\node[blk, fill=sramc, minimum width=2.9cm] (scu) at (2.4,-0.15) {Scale-combine unit\\{\scriptsize int$\rightarrow$FP32, $\times 2^{s_w+s_a}$}\\{\scriptsize (exponent add only)}};
+\draw[->, thick] (2.4,0.9) -- (scu.north);
+\node[blk, minimum width=2.9cm] (acc) at (2.4,-1.55) {FP32 add to running\\partial sum $\rightarrow$ next block};
+\draw[->, thick] (scu) -- (acc);
+\draw[<-, thick] (4.2,-0.15) -- ++(0.7,0) node[right, align=left, font=\sffamily\scriptsize]{E8M0 $s_w$ from\\scale side-band};
+\end{scope}
+\end{tikzpicture}

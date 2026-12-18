@@ -1,0 +1,16 @@
+\begin{tabular}{lr}
+\toprule
+Block & mm$^2$ (N3) \\
+\midrule
+Big MXFP4 array (1024$\times$1024) & 75 \\
+Attention arrays (4$\times$256$^2$) & 48 \\
+On-die SRAM (563 MiB) & 157 \\
+Vector / SFU units & 20 \\
+HBM4 PHY + ctrl ($\times$4) & 56 \\
+HBF UCIe PHY + ctrl ($\times$4) & 36 \\
+CPU UCIe (control + coherent) & 5 \\
+NoC, DMA, prefetch, SMMU-ATC, cmd proc & 40 \\
+Whitespace / integration (15\%) & 66 \\
+\textbf{Accelerator die total} & 503 \\
+\bottomrule
+\end{tabular}

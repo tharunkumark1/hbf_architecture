@@ -1,0 +1,77 @@
+% System / package-level architecture
+\begin{tikzpicture}[
+  font=\sffamily\footnotesize,
+  >=Stealth,
+  blk/.style={draw, rounded corners=2pt, align=center, minimum height=0.8cm, inner sep=2pt},
+  stack/.style={draw, fill=#1, minimum width=2.1cm, minimum height=1.15cm, align=center, rounded corners=1pt},
+  lnk/.style={line width=1.6pt, <->},
+]
+% ---------------- package outline ----------------
+\draw[rounded corners=6pt, fill=gray!4, dashed] (-0.6,-3.1) rectangle (17.2,9.9);
+\node[anchor=north west, font=\sffamily\bfseries\small] at (-0.5,9.85) {Package (2.5D, CoWoS-L class interposer)};
+
+% ---------------- CPU chiplet ----------------
+\draw[fill=cpuc, rounded corners=3pt] (0,0.6) rectangle (4.2,7.4);
+\node[font=\sffamily\bfseries] at (2.1,7.05) {Arm CPU chiplet};
+\node[blk, fill=white, minimum width=3.6cm] (cores) at (2.1,6.1) {Neoverse-class cores\\(64--72, SVE2)};
+\node[blk, fill=white, minimum width=3.6cm] (smmu) at (2.1,4.9) {SMMUv3 + ATS/PRI\\(PASID, SVA)};
+\node[blk, fill=white, minimum width=3.6cm] (rc) at (2.1,3.75) {Root complex\\(PCIe/CXL over UCIe)};
+\node[blk, fill=white, minimum width=3.6cm] (gic) at (2.1,2.65) {GIC + coherent\\home agent / SLC};
+\node[blk, fill=white, minimum width=3.6cm] (lp) at (2.1,1.4) {LPDDR5X ctrl\\(OS, runtime, host data)};
+\node[stack=gray!25, minimum width=3.0cm, minimum height=0.8cm] (lpddr) at (2.1,-1.9) {LPDDR5X\\(host memory)};
+\draw[<->, thick] (lp.south) -- (lpddr.north);
+
+% ---------------- Accelerator die ----------------
+\draw[fill=accc, rounded corners=3pt] (6.3,0.6) rectangle (16.7,7.4);
+\node[font=\sffamily\bfseries] at (11.5,7.05) {Accelerator die (TSMC N3, $\sim$\DieArea mm$^2$)};
+
+% HBF controllers (top row)
+\foreach \i in {0,1,2,3} {
+  \node[blk, fill=hbfc!60, minimum width=2.1cm, minimum height=0.6cm] (hc\i) at (7.75+2.6*\i,6.35) {HBF ctrl \i\\[-1pt]{\scriptsize UCIe-A PHY}};
+}
+% HBM controllers (bottom row)
+\foreach \i in {0,1,2,3} {
+  \node[blk, fill=hbmc!60, minimum width=2.1cm, minimum height=0.6cm] (mc\i) at (7.75+2.6*\i,1.25) {HBM4 ctrl \i\\[-1pt]{\scriptsize 2048-bit PHY}};
+}
+% centre blocks
+\node[blk, fill=white, minimum width=3.0cm, minimum height=0.7cm] (pfe) at (8.6,5.15) {Prefetch / stream\\engine (descriptors)};
+\node[blk, fill=sramc, minimum width=3.6cm, minimum height=0.7cm] (wpb) at (12.6,5.15) {Weight prefetch buffer\\\WpbMiB MiB SRAM};
+\node[blk, fill=bigc, minimum width=4.1cm, minimum height=1.55cm] (big) at (12.4,3.55) {\textbf{Big systolic array}\\\BigR$\times$\BigC{} MXFP4$\times$FP8\\\BigPeakPF PFLOPS};
+\node[blk, fill=white, minimum width=1.9cm, minimum height=1.55cm] (vec) at (15.5,3.55) {Vector /\\SFU\\+ Act.\\SRAM};
+\foreach \i in {0,1,2,3} {
+  \node[blk, fill=attc, minimum width=1.0cm, minimum height=0.7cm, font=\sffamily\scriptsize] (at\i) at (7.25+1.15*\i,2.35) {Attn\\\i};
+}
+\node[font=\sffamily\scriptsize, align=center] at (8.95,3.1) {4$\times$\AttR$\times$\AttR{} FP8\\\AttPeakTF{} TFLOPS};
+\node[blk, fill=white, minimum width=2.4cm, minimum height=0.7cm] (kvd) at (12.4,2.2) {KV DMA\\(paged gather)};
+\node[blk, fill=white, minimum width=1.9cm, minimum height=0.7cm, font=\sffamily\scriptsize] (cp) at (15.5,2.2) {Cmd proc.\\ATC, mailbox};
+\node[blk, fill=white, minimum width=1.6cm, minimum height=1.1cm, font=\sffamily\scriptsize] (ucie) at (7.05,4.05) {UCIe\\ctrl\\+ NoC\\bridge};
+
+% internal arrows
+\foreach \i in {0,1,2,3} { \draw[->, thick, hbfc!80!black] (hc\i.south) -- ++(0,-0.35); }
+\draw[->, thick] (pfe) -- (wpb);
+\draw[->, line width=1.2pt, hbfc!80!black] (wpb.south) -- (wpb.south|-big.north);
+\draw[<->, thick] (big) -- (vec);
+\draw[->, thick, hbmc!80!black] (mc1.north) -- ++(0,0.3);
+\draw[->, thick, hbmc!80!black] (mc2.north) -- (kvd.south);
+\draw[->, thick, hbmc!80!black] (kvd.west) -- (at3.east);
+\draw[<->, thick] (at3.north) to[out=60,in=200] (big.west);
+
+% ---------------- HBF stacks ----------------
+\foreach \i in {0,1,2,3} {
+  \node[stack=hbfc] (hbf\i) at (7.75+2.6*\i,8.75) {\textbf{HBF \i}\\[-1pt]{\scriptsize 512 GB, \HbfBwStack TB/s}};
+  \draw[lnk, hbfc!70!black] (hbf\i.south) -- (hc\i.north|-0,7.4);
+}
+\node[anchor=west, font=\sffamily\scriptsize, align=left] at (16.85-0.2,8.75) {};
+% ---------------- HBM stacks ----------------
+\foreach \i in {0,1,2,3} {
+  \node[stack=hbmc] (hbm\i) at (7.75+2.6*\i,-1.65) {\textbf{HBM4 \i}\\[-1pt]{\scriptsize 36 GB, \HbmBwStack TB/s}};
+  \draw[lnk, hbmc!70!black] (hbm\i.north) -- (mc\i.south|-0,0.6);
+}
+% ---------------- CPU <-> accelerator UCIe ----------------
+\draw[line width=3pt, <->, black!70] (4.2,4.05) -- (6.3,4.05);
+\node[align=center, font=\sffamily\scriptsize, fill=white, inner sep=1pt] at (5.25,5.2) {UCIe-A\\\CpuUcieMods{}$\times$x64\\\CpuUcieTB{} TB/s/dir};
+\node[align=center, font=\sffamily\scriptsize, fill=white, inner sep=1pt] at (5.25,2.75) {CXL.io (ctrl)\\CXL.cache\\CXL.mem};
+
+% legend
+\node[anchor=west, font=\sffamily\scriptsize] at (-0.4,-2.75) {Weights: \NHbf{}$\times$HBF = \HbfCapTot{} GB, \HbfBwTot{} TB/s \quad KV cache: \NHbm{}$\times$HBM4 = \HbmCapTot{} GB, \HbmBwTot{} TB/s \quad Single unified, coherent physical address space};
+\end{tikzpicture}

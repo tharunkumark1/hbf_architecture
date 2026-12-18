@@ -1,0 +1,1158 @@
+\documentclass[10pt,a4paper]{report}
+
+% ---------------------------------------------------------------------------
+% Packages
+% ---------------------------------------------------------------------------
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage[table]{xcolor}
+\usepackage{colortbl}
+\usepackage{tabularx}
+\usepackage{longtable}
+\usepackage{makecell}
+\usepackage{xspace}
+\usepackage{adjustbox}
+\xspaceaddexceptions{$ ^ \times}
+\newcommand{\fitinput}[1]{\begin{adjustbox}{max width=\linewidth}\input{#1}\end{adjustbox}}
+\usepackage{caption}
+\usepackage{float}
+\usepackage{placeins}
+\usepackage{enumitem}
+\usepackage{listings}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,patterns,decorations.pathreplacing,fit,backgrounds}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepgfplotslibrary{groupplots}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=green!40!black,urlcolor=blue!60!black]{hyperref}
+
+% ---------------------------------------------------------------------------
+% Style
+% ---------------------------------------------------------------------------
+\definecolor{cpuc}{HTML}{DCE8F5}
+\definecolor{accc}{HTML}{FFF6E0}
+\definecolor{hbfc}{HTML}{F2A65A}
+\definecolor{hbmc}{HTML}{7FB3D5}
+\definecolor{bigc}{HTML}{A9D18E}
+\definecolor{attc}{HTML}{C5A3D9}
+\definecolor{sramc}{HTML}{F7E08A}
+\definecolor{hl}{HTML}{FFF2B3}
+
+\titleformat{\chapter}[hang]{\normalfont\huge\bfseries}{\thechapter}{0.6em}{}
+\titlespacing*{\chapter}{0pt}{-10pt}{14pt}
+\setlist{itemsep=1pt, topsep=3pt}
+\captionsetup{font=small, labelfont=bf}
+\renewcommand{\arraystretch}{1.12}
+\setlength{\parskip}{3pt}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small HBF-based LLM Inference Accelerator}
+\fancyhead[R]{\small\leftmark}
+\fancyfoot[C]{\thepage}
+\lstset{basicstyle=\ttfamily\footnotesize, frame=single, columns=fullflexible,
+        keywordstyle=\bfseries, morekeywords={for,in,if,then,else,end,wait,issue,signal,parallel}}
+
+\newcommand{\us}{\,$\mu$s\xspace}
+\newcommand{\TBs}{\,TB/s\xspace}
+
+% Auto-generated numbers (python3 model/hbf_model.py)
+\input{generated/macros.tex}
+
+\title{\vspace{-1cm}\textbf{HBF-Based LLM Inference Accelerator}\\[4pt]
+\large Hardware/Software Architecture Specification\\[2pt]
+\normalsize Arm CPU + UCIe-attached systolic accelerator with High Bandwidth Flash (weights)\\ and HBM4 (KV cache), sized for Llama-3.1-405B (MXFP4 weights, FP8 KV)}
+\author{Architecture working draft}
+\date{December 2026 \quad--\quad Revision 0.9}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+This document specifies an inference accelerator that keeps the \emph{weights} of a dense LLM in
+SanDisk High Bandwidth Flash (HBF) and keeps the \emph{KV cache} in Micron HBM4.
+An Arm CPU chiplet connects to the accelerator die over UCIe and shares one coherent,
+unified address space with it.
+Decode in a dense transformer reads every weight once per step, in an order fixed at compile time.
+We exploit that order: a compiler-generated stream program prefetches weights far enough ahead to
+hide the NAND-class latency of HBF.
+The array budget is split by tensor class:
+\begin{itemize}
+  \item one large MXFP4 systolic array (\BigR$\times$\BigC, \BigPeakPF\,PFLOPS) runs all weight
+  GEMMs, which are \FfnFracPct\% FFN;
+  \item four small FP8 arrays (\AttR$\times$\AttR each, \AttPeakTF\,TFLOPS in total) run the
+  KV-side attention at the full HBM4 bandwidth.
+\end{itemize}
+The package holds \NHbf HBF stacks (\HbfCapTot\,GB, \HbfBwTot\TBs) and \NHbm HBM4 stacks
+(\HbmCapTot\,GB, \HbmBwTot\TBs).
+On Llama-3.1-405B it sustains \DTpsChip decode tokens/s per chip at \DTpsUser tokens/s per user
+with \BD concurrent 8K-context sequences.
+A single user reaches \SingleTps tokens/s.
+An 8K prompt prefills in \TtftEightK\,s.
+The accelerator die is about \DieArea\,mm$^2$ in N3, and the package draws about \PkgPower\,W.
+An analytical model generates every number in this document, so the figures can be re-derived when
+vendors publish final HBF and HBM4 parameters.
+\end{abstract}
+
+\tableofcontents
+
+% ===========================================================================
+\chapter{Introduction}
+% ===========================================================================
+
+\section{Motivation}
+Serving a frontier-scale dense model is first a \emph{capacity} problem and then a
+\emph{bandwidth} problem.
+Llama-3.1-405B needs \WStoredGB\,GB even in MXFP4, which is more than the HBM on any single
+accelerator package available today.
+Deployments therefore shard the model across 8--16 GPUs.
+Sharding pays for tensor-parallel all-reduces on every layer, and much of the HBM it buys holds
+weights rather than KV cache.
+
+High Bandwidth Flash (HBF) stacks NAND dies with through-silicon vias.
+Its first open specification, published through OCP in 2026, defines stacks of up to 512\,GB with
+bandwidth grades from 0.4 to 3.0\TBs over a UCIe host interface~\cite{ocphbf,srhbf}.
+That is roughly 14$\times$ the capacity of an HBM4 stack at comparable bandwidth.
+HBF has two drawbacks:
+\begin{itemize}
+  \item its read latency is NAND-class, tens of microseconds rather than about 100\,ns;
+  \item it cannot be written at byte granularity and has finite endurance.
+\end{itemize}
+Both are acceptable for weights, which are read-only between model updates and are read in a
+statically known order.
+Both are unacceptable for the KV cache, which is read-modify-append on every step.
+That split defines the architecture in this document:
+\begin{center}
+\textbf{weights $\rightarrow$ HBF (capacity, streaming) \qquad KV cache $\rightarrow$ HBM4 (random access, low latency)}
+\end{center}
+
+\section{Key ideas}
+\begin{enumerate}
+  \item \textbf{Deterministic weight streaming.}
+  For a dense model the sequence of weight addresses in a decode step is identical every step.
+  The compiler emits it once as a \emph{stream program}.
+  A hardware prefetch engine replays the program with a lead of
+  BW$\times$latency $\approx$ \InflightMiB\,MiB.
+  HBF latency then never appears on the critical path (Section~\ref{sec:prefetch}).
+
+  \item \textbf{Heterogeneous arrays matched to data sources.}
+  \begin{itemize}
+    \item Every byte that streams from HBF terminates in one large MXFP4 weight-stationary array.
+    \item Every byte that comes from HBM4 terminates in four FP8 attention arrays.
+    \item The two engines run concurrently on dependent phases of the same layer.
+  \end{itemize}
+
+  \item \textbf{Balanced sizing.}
+  The big array is sized so that its decode GEMM time equals the HBF streaming time at
+  $B^*\approx\BStar$ tokens per step.
+  \BD tokens of that come from decode, which is the KV-capacity limit at 8K context.
+  The rest of the array's time absorbs chunked prefill, which costs no extra weight traffic.
+
+  \item \textbf{Minimal software disruption.}
+  \begin{itemize}
+    \item The accelerator enumerates as a PCIe device carried over UCIe, so the standard driver
+    model, VFIO and IOMMU flows apply.
+    \item Data moves by coherent load/store and DMA in a shared virtual address space (SMMUv3 SVA,
+    ATS/PRI), so no buffers are copied.
+  \end{itemize}
+\end{enumerate}
+
+\section{Summary of results}
+Table~\ref{tab:headline} lists the headline figures.
+All of them come from \texttt{model/hbf\_model.py}, and the assumptions behind them are in
+Appendix~\ref{app:assumptions}.
+
+\begin{table}[H]
+\centering
+\caption{Headline architecture figures (Llama-3.1-405B, MXFP4 weights, FP8 KV).}
+\label{tab:headline}
+\begin{tabular}{ll}
+\toprule
+Big (FFN) systolic array & \BigR$\times$\BigC{} PEs, MXFP4$\times$FP8, \BigPeakPF PFLOPS @ \Freq GHz \\
+Attention systolic arrays & 4 $\times$ \AttR$\times$\AttR{} PEs, FP8, \AttEachPeakTF TFLOPS each (\AttPeakTF total) \\
+HBF (weights) & \NHbf{} stacks, \HbfCapTot GB, \HbfBwTot TB/s raw (\HbfBwSus sustained), UCIe \\
+HBM4 (KV cache) & \NHbm{} stacks, \HbmCapTot GB, \HbmBwTot TB/s raw (\HbmBwSus sustained) \\
+On-die SRAM & \SramTotMiB MiB, including a \WpbMiB MiB weight prefetch buffer \\
+CPU link & UCIe-A, \CpuUcieMods{}$\times$x64, \CpuUcieTB TB/s per direction, CXL.io/cache/mem \\
+\midrule
+Balanced batch $B^*$ & \BStar tokens per decode step \\
+KV capacity & \KVCapKTok K tokens (\BD $\times$ 8K, 16 $\times$ 32K, 4 $\times$ 128K) \\
+Decode, design point & \DTpsChip tok/s/chip at \DTpsUser tok/s/user (B=\BD, \CtxD) \\
+Decode, single stream & \SingleTps tok/s (step \SingleStepMs ms) \\
+Chunked prefill absorbed & +\PfAbsorbTps prefill tok/s at $\le$5\% decode slowdown \\
+TTFT (dedicated) & \TtftTwoK s @ 2K, \TtftEightK s @ 8K, \TtftThirtyTwoK s @ 32K \\
+Die area / package power & $\sim$\DieArea mm$^2$ (N3) / $\sim$\PkgPower W (\TokPerJ tok/J) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ===========================================================================
+\chapter{Workload Analysis: Llama-3.1-405B}
+% ===========================================================================
+\label{ch:workload}
+
+\section{Model structure}
+Llama-3.1-405B~\cite{llama3} is a dense decoder-only transformer:
+\begin{itemize}
+  \item $L=126$ layers with hidden size $d=16384$;
+  \item a SwiGLU FFN with intermediate size $d_{ff}=53248$;
+  \item grouped-query attention with $H_q=128$ query heads, $H_{kv}=8$ KV heads (group size
+  $G=\GQAGroup$) and head dimension $d_h=128$;
+  \item vocabulary $V=128256$, with untied embedding and LM head.
+\end{itemize}
+Table~\ref{tab:workload} breaks the weights down.
+FFN weights are \FfnFracPct\% of all parameters and attention projections are \AttnFracPct\%.
+
+\begin{table}[H]
+\centering
+\caption{Parameter and MXFP4 byte breakdown (4.25 bits/weight).}
+\label{tab:workload}
+\fitinput{generated/tab_workload.tex}
+\end{table}
+
+\paragraph{MXFP4.}
+The OCP Microscaling format~\cite{ocpmx} groups 32 elements along the reduction (K) dimension.
+Each element is stored as E2M1 (4 bits) and the group shares one E8M0 scale (8 bits).
+That averages 4.25 bits per weight, so the stored model is \WStoredGB\,GB.
+One decode step streams \WStreamGB\,GB from HBF: all layers plus the LM head.
+Embedding rows are gathered, not streamed.
+
+\section{Decode is weight-bandwidth bound}
+A decode step with $T$ tokens in flight performs about $2PT$ FLOPs on the $P\approx\ParamTotalB$\,B
+weights and reads every weight once.
+The arithmetic intensity is therefore
+\[
+  I_{\text{weights}} = \frac{2PT}{P\cdot b_w} = \frac{2T}{0.531}\ \text{FLOP/B}\;\approx 3.8\,T .
+\]
+At $T=1$ the step time is purely HBF-bound:
+\[
+t_{\text{step}}^{\min} = \frac{\WStreamGB\ \text{GB}}{\HbfBwSus\ \text{TB/s}} = \TWStepMs\ \text{ms}
+\;\Rightarrow\; \le \TokSUserMax\ \text{tok/s per user}.
+\]
+This ceiling on interactivity depends only on the aggregate HBF bandwidth.
+Throughput per chip grows linearly with batch until the arrays saturate.
+The next sections are built on that point.
+
+\section{KV cache}
+With FP8 E4M3 KV, each token costs
+$2\cdot L\cdot H_{kv}\cdot d_h\cdot 1\,\text{B} = \KVTokB$\,B ($\approx$\KVTokKiB\,KiB).
+That is \KVTokLayerB\,B per layer.
+A 128K-token sequence therefore needs \KVSeqOneTwentyEightKGB\,GB.
+With \HbmCapTot\,GB of HBM4, of which \KVReserveGB\,GB is reserved, the device holds
+\KVCapTok tokens of KV cache (Table~\ref{tab:kv}).
+
+\begin{table}[H]
+\centering
+\caption{FP8 KV-cache footprint and HBM4-limited concurrency.}
+\label{tab:kv}
+\fitinput{generated/tab_kv.tex}
+\end{table}
+
+Decode attention reads every cached token once per step for each active sequence.
+Its intensity is
+$I_{att}=\frac{4\,G\,d_h}{2\,d_h}=2G=32$\,FLOP/B, independent of batch.
+Attention is therefore HBM-bandwidth bound.
+The arrays that execute it must consume KV data at the full HBM4 rate, about
+$32\times\HbmBwSus\TBs\approx 320$\,TFLOPS of useful FP8 work.
+
+\section{Implications for the architecture}
+\begin{itemize}
+  \item \textbf{FFN dominance.}
+  \FfnFracPct\% of streamed bytes and FLOPs are in the FFN.
+  One large array, fed directly by the HBF stream, should own all weight GEMMs.
+  The QKV and O projections run on the same array because they also stream from HBF in MXFP4.
+  \item \textbf{Attention is a different machine.}
+  Its operands come from HBM4, are FP8 and stay at 32 FLOP/B at any batch size.
+  Its matrices are skinny ($M=G=16$ query rows per KV head in decode).
+  Small arrays with fast stationary-operand reload are the right shape for it.
+  \item \textbf{Capacity couples batch and context.}
+  $B_{max}\cdot\text{ctx}\le\KVCapTok$.
+  At 8K that gives $B_{max}=\BD$, which sets the decode share of the balanced batch.
+\end{itemize}
+
+% ===========================================================================
+\chapter{System Architecture}
+% ===========================================================================
+\label{ch:system}
+
+\section{Overview}
+Figure~\ref{fig:system} shows the package.
+\begin{itemize}
+  \item \textbf{Arm CPU chiplet} (Neoverse-class, 64--72 cores).
+  It runs the OS, the serving runtime and the scheduler, and owns the SMMUv3 and the coherent home
+  agent.
+  \item \textbf{Accelerator die.}
+  It holds the systolic arrays, about \SramTotMiB\,MiB of SRAM, the stream and prefetch engines,
+  the HBF controllers (UCIe) and the HBM4 controllers.
+  \item \textbf{\NHbf HBF stacks} on the north edge hold the weights.
+  \textbf{\NHbm HBM4 stacks} on the south edge hold the KV cache.
+\end{itemize}
+The CPU and the accelerator connect through a wide UCIe-A link.
+That link carries control traffic (PCIe/CXL.io semantics) and coherent CPU access to device memory
+(CXL.cache/mem semantics).
+Tensor streams never cross it.
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{\input{figs/fig_system.tex}}
+\caption{Package-level architecture.
+Both memory types attach to the accelerator die.
+The CPU sees all memory as one coherent physical address space through UCIe.}
+\label{fig:system}
+\end{figure}
+
+\section{Memory topology and capacity plan}
+\label{sec:stackmix}
+The accelerator die has room for about eight memory stack sites along its shoreline.
+Splitting them between HBF and HBM4 trades two things:
+\begin{itemize}
+  \item HBF stacks set the weight-streaming bandwidth, and with it tokens/s per user;
+  \item HBM4 stacks set the KV capacity, and with it the batch size.
+\end{itemize}
+Table~\ref{tab:stackmix} evaluates every split with the full model.
+The \textbf{4\,+\,4} split gives the highest chip throughput at both 8K and 32K context, so we
+adopt it.
+Fewer HBF stacks lose interactivity faster than the extra batch recovers.
+Fewer HBM4 stacks starve the batch.
+The design keeps \HbfCapTot\,GB of HBF, \ModelFitsX$\times$ the model.
+Section~\ref{sec:disturb} uses that headroom to run the NAND in pSLC mode for endurance, and it
+also allows a resident draft model for speculative decoding.
+
+\begin{table}[H]
+\centering
+\caption{Stack-mix trade-off (big array \BigR$^2$, WPB \WpbMiB MiB).
+$B_{ctx}$ is the HBM4-limited batch; tok/s is decode throughput per chip.}
+\label{tab:stackmix}
+\fitinput{generated/tab_stackmix.tex}
+\end{table}
+
+\section{Unified memory and address map}
+All memories sit in a single 52-bit physical address space that both the CPU and the accelerator
+can address (Table~\ref{tab:addrmap}).
+In CXL terms the accelerator behaves as a Type-2 device that exposes host-managed device memory
+(HDM).
+\begin{itemize}
+  \item \textbf{HBM4 region (\HbmCapTot\,GB).}
+  This is coherent device memory with bias-based coherence.
+  During inference, KV pages are in \emph{device bias}, so the accelerator reads and appends without
+  snooping the host.
+  The runtime flips pages to host bias only for debugging or KV migration.
+  \item \textbf{HBF region (\HbfCapTot\,GB).}
+  The CPU can load from it, but stores are not supported, because NAND is not byte-writable.
+  Writes (model install, refresh) go through a \emph{program} command queue in the HBF controller,
+  which stages data in 128\,KiB stripe units and programs whole NAND pages.
+  Because the region is read-only to all agents during inference, it generates no coherence traffic.
+  \item \textbf{Host LPDDR5X.}
+  This is ordinary system memory.
+  Request buffers, token IDs and optional logits live here and are reached by device DMA with
+  SVA addresses.
+\end{itemize}
+
+\begin{table}[H]
+\centering
+\caption{System physical address map (illustrative).}
+\label{tab:addrmap}
+\begin{adjustbox}{max width=\linewidth}
+\begin{tabular}{llll}
+\toprule
+Region & Size & Attributes & Primary user \\
+\midrule
+Host LPDDR5X & 256--512 GB & WB cacheable, coherent & CPU (OS, runtime, I/O buffers) \\
+Accelerator MMIO (BAR0) & 64 MB & Device-nGnRE & Doorbells, queue regs, telemetry \\
+Accelerator SRAM window (BAR2) & \SramTotMiB MiB & Device, debug only & Firmware, debug \\
+HBM4 (HDM) & \HbmCapTot GB & Coherent, device-bias default & KV cache, activations, logits \\
+HBF (HDM, read-only) & \HbfCapTot GB & Read-only, non-coherent stream & Weights (stream program) \\
+HBF program aperture & 16 MB & Command queue & Model install, refresh (firmware) \\
+\bottomrule
+\end{tabular}
+\end{adjustbox}
+\end{table}
+
+\section{Data flows}
+\begin{enumerate}
+  \item \textbf{Weights:} HBF $\rightarrow$ UCIe PHY $\rightarrow$ stream engine $\rightarrow$ WPB
+  $\rightarrow$ MXFP4 unpack $\rightarrow$ big array.
+  The path is unidirectional and runs at \HbfBwSus\TBs sustained, about \HbfBytesPerCycle\,B per
+  cycle.
+  \item \textbf{KV cache:} HBM4 $\rightarrow$ KV DMA (page-table gather) $\rightarrow$ attention
+  SRAM $\rightarrow$ attention arrays.
+  New K/V vectors are appended to HBM4 after the QKV projection.
+  \item \textbf{Activations:} these stay on-die in a 32\,MiB activation SRAM.
+  They move between the big array, the vector units and the attention arrays.
+  \item \textbf{Control:} the CPU runtime writes a step descriptor into a submission queue in host
+  memory and rings a doorbell in BAR0.
+  The command processor fetches the descriptor, launches the layer loop and posts completion
+  (token IDs) through MSI-X or polled memory.
+\end{enumerate}
+
+% ===========================================================================
+\chapter{Interconnect and Control Plane}
+% ===========================================================================
+
+\section{CPU--accelerator UCIe link}
+The link is built from \CpuUcieMods{} UCIe advanced-package x64 modules at 32\,GT/s, giving
+\CpuUcieTB\TBs per direction~\cite{ucie}.
+UCIe maps PCIe and CXL onto its die-to-die adapter in flit mode.
+The design uses that mapping as follows:
+\begin{itemize}
+  \item \textbf{CXL.io / PCIe for control.}
+  This covers configuration space, BARs, MSI-X, ATS and PRI.
+  To the OS the accelerator is a standard PCIe endpoint.
+  It is discovered through ECAM, bound to a PCI driver and assigned to VMs through VFIO/SR-IOV.
+  \item \textbf{CXL.cache.}
+  The accelerator caches host lines coherently, for example request descriptors and sampling
+  parameters, without explicit flushes.
+  \item \textbf{CXL.mem.}
+  The CPU loads from and stores to device HBM4 (HDM), and loads from HBF, directly.
+\end{itemize}
+The specification asks for control ``as PCIe'' and data ``over UCIe''.
+Here both run over the same physical UCIe link, separated by protocol.
+The control plane keeps PCIe software compatibility.
+The data plane avoids PCIe's copy-based DMA model because both agents share one coherent address
+space.
+Tensor traffic stays inside the accelerator package and never touches this link.
+That is why \CpuUcieTB\TBs is ample: it is used for steady-state control, sampling results and
+model installation.
+At 80\% link efficiency a full model install from host memory takes about \ModelLoadS\,s; in
+practice the NAND program rate limits it.
+
+\section{Address translation: SMMUv3 with ATS/PRI}
+The accelerator uses Shared Virtual Addressing (SVA).
+Each serving process binds a PASID, and the accelerator issues virtual addresses that the CPU's
+SMMUv3 translates against the process page tables~\cite{smmu}.
+Three mechanisms keep translation off the critical path:
+\begin{enumerate}
+  \item \textbf{ATS with a device-side ATC.}
+  The accelerator requests translations from the SMMU (PCIe ATS) and caches them in a 4K-entry
+  Address Translation Cache.
+  It then issues pre-translated requests, which bypass the SMMU on the data path.
+  \item \textbf{Huge pages for device memory.}
+  HBF and HBM4 are mapped with 1\,GB pages (2\,MB for KV pages, if the runtime prefers).
+  The whole device memory needs at most $\HbfCapTot/1 + \HbmCapTot/1 \approx 2.2$K entries, so it
+  fits in the ATC and the hit rate in steady state is 100\%.
+  \item \textbf{Pinned, pre-resolved hot paths.}
+  The stream program and the KV block tables are built at model load and pinned.
+  The compiler resolves their addresses to device-physical form once.
+  Per-step weight and KV traffic therefore needs \emph{zero} translations.
+  ATS covers host buffers.
+  PRI lets those buffers be pageable, with faults serviced by the OS.
+\end{enumerate}
+
+\section{HBF attachment over UCIe}
+The OCP HBF specification defines the xPU--HBF host interface on UCIe~\cite{ocphbf}.
+At \HbfBwStack\TBs per stack the die needs \HbfModsPerStack UCIe-A x64 modules per stack at
+32\,GT/s, or \HbfModsPerStackSixtyFour at 64\,GT/s.
+Advanced-package UCIe provides about 1.3\TBs per mm of shoreline~\cite{ucie}, so each HBF stack
+needs roughly 1.5\,mm of die edge.
+That is less than an HBM4 PHY, which is why four HBF stacks fit on the north edge.
+The weight path only reads, so most of the PHY lanes are configured in the stack-to-xPU direction.
+
+% ===========================================================================
+\chapter{Accelerator Microarchitecture}
+% ===========================================================================
+
+\section{Overview}
+Figure~\ref{fig:accel} shows the datapath.
+Two independent streaming paths meet in the activation SRAM:
+\begin{itemize}
+  \item the \emph{weight path}: HBF $\rightarrow$ WPB $\rightarrow$ big array;
+  \item the \emph{KV path}: HBM4 $\rightarrow$ attention arrays.
+\end{itemize}
+A command processor sequences layers.
+Hardware barriers let the big array, the attention arrays and the vector units run on dependent
+phases without software round trips.
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{\input{figs/fig_accel.tex}}
+\caption{Accelerator datapath.
+Orange: weight stream from HBF.
+Blue: KV stream from HBM4.
+Dashed: control.}
+\label{fig:accel}
+\end{figure}
+
+\section{\texorpdfstring{Big systolic array (\BigR$\times$\BigC)}{Big systolic array (1024 x 1024)}}
+\label{sec:big}
+\paragraph{Dataflow.}
+The array is weight-stationary.
+A tile of \BigR (K) $\times$ \BigC (N) MXFP4 weights, \BigTileKB\,KB including scales, sits in the
+PE registers.
+Activations for $T$ tokens stream west to east, one row of K per cycle.
+FP32 partial sums flow north to south and leave at the south edge.
+Each PE has a \emph{shadow} weight register.
+The next tile loads through dedicated column buses while the current tile computes, so tile swaps
+cost no cycles.
+At the sustained HBF rate a new tile arrives every \BigTileCycles cycles.
+The array spends about $T/\eta$ cycles on each tile, where $\eta=0.9$ accounts for pipeline fill
+and drain, so:
+\begin{itemize}
+  \item when $T<\eta\cdot\BigTileCycles\approx\BStar$ the array waits on HBF;
+  \item when $T>\BStar$ HBF waits on the array.
+\end{itemize}
+This gives the \emph{balanced batch}
+\begin{equation}
+  B^* = \frac{R\cdot C\cdot f\cdot\eta\cdot b_w}{BW_{HBF}} = \BStar\ \text{tokens}.
+  \label{eq:bstar}
+\end{equation}
+
+\paragraph{PE and MX block handling (Figure~\ref{fig:pe}).}
+Each PE performs one E2M1$\times$E4M3 multiply per cycle.
+The product is exact in a roughly 10-bit fixed-point form, and partial sums accumulate in a
+$\sim$22-bit fixed-point adder.
+Weights (MXFP4) and activations (MXFP8, quantised on the fly by the vector unit) are both blocked
+by 32 along K.
+Every group of 32 consecutive rows in a column therefore shares one weight scale $s_w$ and one
+activation scale $s_a$.
+At each block boundary a \emph{scale-combine unit} converts the integer partial sum to FP32,
+multiplies it by $2^{s_w+s_a}$, which is just an exponent add because E8M0 scales are powers of
+two, and adds the result to the running FP32 sum.
+FP32 adders are thus needed in only 1 of every 32 rows.
+This keeps the PE small, about 55\,$\mu$m$^2$ in N3 (assumed), and the block scales come in on a
+side-band that adds only 0.25 bits per weight.
+
+\begin{figure}[H]
+\centering
+\resizebox{0.95\textwidth}{!}{\input{figs/fig_pe.tex}}
+\caption{(a) Weight-stationary W4A8 PE with shadow register.
+(b) A 32-row column segment shares MX scales; FP32 conversion happens once per block.}
+\label{fig:pe}
+\end{figure}
+
+\paragraph{Sizing (Table~\ref{tab:bigsweep}).}
+We evaluated power-of-two arrays from 256$^2$ to 2048$\times$1024.
+\begin{itemize}
+  \item 512$\times$1024 ($B^*=65$) only just covers the \BD-sequence decode batch.
+  It has no headroom left for prefill, and it doubles TTFT.
+  \item 1024$\times$1024 ($B^*=\BStar$) is the smallest size that:
+  \begin{itemize}
+    \item reaches the HBF-bound decode rate at the design batch;
+    \item leaves about half of each step for chunked prefill;
+    \item gives an 8K TTFT under 3\,s.
+  \end{itemize}
+  \item 2048$\times$1024 doubles the area and does not improve decode.
+  Decode is HBF- and attention-bound at that point, and only long-prompt TTFT improves.
+\end{itemize}
+We therefore choose \textbf{\BigR$\times$\BigC} at \Freq\,GHz: \BigPEs MACs, \BigPeakPF\,PFLOPS of
+MXFP4.
+For partially filled batches the array can be split into four 512$\times$512 quadrants that work
+on independent N-slices of the same weight tile set.
+This keeps utilisation up during prefill of short prompts.
+
+\begin{table}[H]
+\centering
+\caption{Big-array size sweep at the design point (B=\BD, \CtxD, WPB \WpbMiB MiB).
+``Prefill tok/s'' is chunked-prefill throughput absorbed at $\le$5\% decode slowdown.}
+\label{tab:bigsweep}
+\fitinput{generated/tab_bigsweep.tex}
+\end{table}
+
+\section{\texorpdfstring{Attention arrays (4 $\times$ \AttR$\times$\AttR)}{Attention arrays (4 x 256 x 256)}}
+\label{sec:att}
+\paragraph{Decode dataflow (GQA-aware).}
+For one KV head the decode attention computes $S=QK^\top$ with $Q\in\mathbb{R}^{G\times d_h}$
+($G=16$) and $K\in\mathbb{R}^{n\times d_h}$, followed by $O=\mathrm{softmax}(S)V$.
+The array keeps a \emph{K tile} or \emph{V tile} stationary and streams the $G=16$ query rows (or
+probability rows) through it.
+A tile then completes in $G=16$ cycles, provided its stationary operand loads in 16 cycles.
+Each array therefore loads \AttLoadRows rows per cycle into double-buffered stationary registers.
+\begin{itemize}
+  \item For $QK^\top$ the reduction is over $d_h=128$, so a 256-wide array uses 128 rows and
+  covers 256 tokens per tile.
+  \item For $PV$ the reduction is over tokens (256 rows) and the output covers $d_h=128$ columns.
+\end{itemize}
+Either way a tile carries 32\,KiB of FP8 KV per 16 cycles.
+The KV consumption rate is
+\begin{equation}
+R_{att} = n_{att}\, f\, \frac{b_{QK}+b_{PV}}{c_{QK}+c_{PV}} = \AttDecRateTB\ \text{TB/s} \;\ge\; BW_{HBM,sus}=\HbmBwSus\ \text{TB/s}.
+\end{equation}
+Softmax is computed online, FlashAttention-style~\cite{flash}.
+Each array's output pipeline tracks the running max and sum.
+A small SFU merges partial outputs across KV tiles and across arrays.
+
+\paragraph{Mapping.}
+The 8 KV heads are split two per array.
+Each array processes all sequences of the batch for its two heads, so its KV DMA stream comes from
+a disjoint set of HBM4 pages.
+Paged-KV blocks for head pair $h$ are allocated on HBM4 stack $h \bmod 4$ with channel
+interleaving, so the four arrays draw evenly from all four stacks.
+
+\paragraph{Sizing (Table~\ref{tab:attsweep}).}
+\begin{itemize}
+  \item 128$\times$128 arrays can absorb only 61\% of HBM4 bandwidth.
+  Decode attention then takes 1.6$\times$ longer and decode throughput drops 18\%.
+  \item 256$\times$256 is the smallest power of two that saturates HBM4.
+  It also brings 32K-token prefill attention in line with the big array's GEMM time.
+  \item 512$\times$512 quadruples the area and gains nothing in decode.
+\end{itemize}
+We choose \textbf{4 $\times$ \AttR$\times$\AttR FP8}: \AttPEs MACs, \AttPeakTF\,TFLOPS.
+
+\begin{table}[H]
+\centering
+\caption{Attention-array size sweep (decode at B=\BD, \CtxD; prefill attention at 32K).}
+\label{tab:attsweep}
+\fitinput{generated/tab_attsweep.tex}
+\end{table}
+
+\paragraph{Prefill mode.}
+In prefill, $M$ is the chunk length times $G$ (thousands of rows).
+The arrays then run as ordinary dense GEMM engines at about 70\% utilisation (assumed).
+Optionally the big array has an MXFP8$\times$MXFP8 mode at half rate, in which each PE pair fuses
+into an 8$\times$8 multiplier.
+In that mode it can take part of the attention FLOPs for prompts beyond 32K
+(Section~\ref{sec:ttft}).
+
+\section{Vector and special-function units}
+An 8192-lane BF16 vector engine handles the remaining operations, which are all streaming and
+elementwise or reductions:
+\begin{itemize}
+  \item RMSNorm and RoPE;
+  \item SwiGLU ($\mathrm{SiLU}(g)\odot u$) and residual adds;
+  \item MXFP8 activation quantisation (block max $\rightarrow$ E8M0 scale);
+  \item KV quantisation to FP8 with per-head scale;
+  \item the softmax merge;
+  \item on-device sampling: top-k, top-p and temperature over the 128K-entry vocabulary.
+\end{itemize}
+Per layer these take $\le$\,4\us at the design batch, under 2\% of layer time.
+
+\section{On-die SRAM}
+\begin{table}[H]
+\centering
+\caption{On-die SRAM budget.}
+\label{tab:sram}
+\fitinput{generated/tab_sram.tex}
+\end{table}
+The activation SRAM must hold the FFN intermediate for up to $2B^*$ tokens in double buffer,
+about \ActNeedMiB\,MiB, which sets its size at 32\,MiB.
+The WPB is the largest structure.
+It is sized in Section~\ref{sec:wpb} to absorb the HBF stream while the attention phase runs.
+
+\section{Command processor and synchronisation}
+A small RISC-V management core and a hardware command processor take care of:
+\begin{itemize}
+  \item fetching step descriptors from host submission queues over CXL.cache;
+  \item launching the per-layer microcode loop;
+  \item maintaining three hardware \emph{phase barriers} per layer: QKV done, attention done and
+  FFN done.
+\end{itemize}
+The stream engine runs open-loop against the stream program.
+Credit-based flow control on WPB occupancy is its only feedback.
+Software is involved only at step boundaries.
+
+% ===========================================================================
+\chapter{Memory Subsystem and Latency Hiding}
+% ===========================================================================
+\label{sec:prefetch}
+
+\section{HBF controller and stream engine}
+Each HBF controller manages one stack over UCIe.
+It exposes two queue classes:
+\begin{itemize}
+  \item a high-throughput \emph{stream queue}, fed by the prefetch engine;
+  \item a low-priority \emph{management queue} for program, erase, refresh and read-retry.
+\end{itemize}
+The stream engine executes a \emph{stream program}: a nested-loop descriptor list
+(layer $\times$ matrix $\times$ tile) emitted once per model by the compiler.
+Each descriptor names a base, a stride, a count and a destination WPB slot.
+The whole program for Llama-405B fits in less than 64\,KiB.
+It expands to about \DescPerStep tile fetches per step.
+
+\paragraph{Layout (Figure~\ref{fig:layout}).}
+Weights are written to HBF in \emph{consumption order}: the order of the stream program, not
+tensor order.
+The data is striped in 128\,KiB units across the 4 stacks and all their channels and sub-arrays.
+A linear walk of the descriptor list therefore keeps every channel equally busy.
+Each MX scale block is stored next to its 32 elements, so one read delivers complete blocks.
+
+\begin{figure}[H]
+\centering
+\resizebox{0.95\textwidth}{!}{\input{figs/fig_layout.tex}}
+\caption{Consumption-ordered striping of weight tiles across HBF stacks and channels.}
+\label{fig:layout}
+\end{figure}
+
+\section{Hiding HBF latency: Little's law}
+To sustain bandwidth $BW$ against latency $\lambda$, the memory system must keep $BW\cdot\lambda$
+bytes in flight.
+With $\lambda=\HbfLatUs$\us (assumed; NAND-class $t_R$) this is \InflightMiB\,MiB in total,
+\InflightStackMiB\,MiB per stack (Table~\ref{tab:prefetch}).
+The bytes in flight are \emph{inside the HBF stacks}, in sense amplifiers and page buffers, not in
+on-die SRAM.
+The accelerator only has to \emph{issue} requests early enough.
+Because the address stream is known in advance, the prefetch engine simply runs \LeadTiles big-array
+tiles, about 10\% of a layer, ahead of consumption.
+This places two requirements on HBF:
+\begin{enumerate}
+  \item at least \OutstandingReads outstanding \HbfPageKiB\,KiB reads per stack, which is
+  sub-array-level parallelism that the HBF architecture is designed to provide;
+  \item a tag space of the same depth in the UCIe host interface.
+\end{enumerate}
+If latency is 3$\times$ worse than assumed, the lead distance grows to 34\% of a layer.
+That is still feasible, because the lead is a pointer offset, not a buffer.
+
+\begin{table}[H]
+\centering
+\caption{Prefetch depth as a function of HBF read latency.}
+\label{tab:prefetch}
+\fitinput{generated/tab_prefetch.tex}
+\end{table}
+
+\section{Overlapping attention with the weight stream: the WPB}
+\label{sec:wpb}
+Within a layer the computation is strictly sequential:
+QKV projection $\rightarrow$ attention $\rightarrow$ O projection $\rightarrow$ FFN.
+While the attention arrays work (about \DTAttUs\us at the design point), the big array has nothing
+to do for this batch.
+The HBF stream must not pause, because every microsecond of HBF idleness adds directly to step
+time.
+The weight prefetch buffer (WPB) absorbs the stream during attention: the O-projection weights and
+the first FFN tiles.
+After attention, the big array drains the WPB at its compute rate, which is
+$B^*/B\approx 2\times$ the stream rate, and catches up.
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{\input{figs/fig_timeline.tex}}
+\caption{Steady-state timeline for two layers at the design point (B=\BD, \CtxD).
+The WPB covers \TCoverUs\us of the \DTAttUs\us attention phase.
+The uncovered \DExposedUs\us (hatched) is the only HBF stall.}
+\label{fig:timeline}
+\end{figure}
+
+The stream stalls only once the WPB is full:
+\begin{equation}
+t_{layer} = \max\Big(\underbrace{t_{big}+t_{att}+t_{vec}}_{\text{compute chain}},\;
+\underbrace{t_W + \max(0,\,t_{att}-t_{cover})}_{\text{stream + stall}}\Big),\qquad
+t_{cover}=\frac{S_{WPB}}{BW_{HBF}}.
+\end{equation}
+Table~\ref{tab:wpb} sweeps the WPB size.
+With no WPB the chip loses 23\% of throughput, falling to \NoWpbTpsChip tok/s.
+\WpbMiB\,MiB recovers almost all of it for about 140\,mm$^2$ of SRAM.
+That area is affordable because the die is pad-limited by its eight stack PHYs, not
+logic-limited.
+Doubling to 1\,GiB adds only another 4\%.
+
+\begin{table}[H]
+\centering
+\caption{WPB size ablation at the design point.}
+\label{tab:wpb}
+\fitinput{generated/tab_wpb.tex}
+\end{table}
+
+\section{HBM4 KV-cache manager}
+\begin{itemize}
+  \item \textbf{Paged KV}~\cite{vllm}.
+  Each block holds 16 tokens $\times$ 1 layer $\times$ 2 KV heads.
+  The block tables live in HBM4, and the KV DMA engine walks them in hardware.
+  The runtime allocates and frees blocks; the hardware never allocates.
+  \item \textbf{Append.}
+  After the QKV projection, the vector unit quantises K and V to FP8.
+  The KV DMA engine writes them to the tail block of each sequence, which costs about 2\,KB per
+  token per layer (negligible).
+  \item \textbf{Placement.}
+  Head pair $h$ maps to stack $h$, so each attention array has a private bandwidth share and the
+  arrays do not contend.
+  \item \textbf{Overflow.}
+  When the batch would exceed HBM4 capacity, the runtime pre-empts sequences.
+  Their KV either moves to host LPDDR5X over CXL.mem or is recomputed later.
+  KV is never written to HBF, because the write traffic would destroy endurance.
+\end{itemize}
+
+\section{HBF reliability: read disturb and endurance}
+\label{sec:disturb}
+The design reads every weight block once per step, \StepsPerS times per second.
+That is \ReadsPerDayM\,M reads per block per day, a read pattern unlike any SSD's.
+NAND blocks must be refreshed (rewritten) after a read-disturb threshold.
+Table~\ref{tab:disturb} uses illustrative thresholds, because vendor data for HBF is not public.
+\begin{itemize}
+  \item In native TLC mode the device would refresh every block roughly hourly and wear out in
+  months.
+  \item In \textbf{pSLC mode} disturb tolerance and endurance both improve by about 10$\times$.
+  Capacity drops to \PslcCapGB\,GB, which is still 3$\times$ the model, and reads are faster.
+\end{itemize}
+We therefore \textbf{specify pSLC operation}.
+Firmware refreshes in the background through the management queue: it copies a block to a spare,
+remaps it and erases the original.
+The 3$\times$ capacity headroom provides spare blocks.
+Refresh traffic is below 0.1\% of stream bandwidth.
+
+\begin{table}[H]
+\centering
+\caption{Read-disturb refresh and endurance at the design point (thresholds illustrative).}
+\label{tab:disturb}
+\fitinput{generated/tab_disturb.tex}
+\end{table}
+
+% ===========================================================================
+\chapter{Dataflow and Mapping}
+% ===========================================================================
+
+\section{Per-layer schedule}
+Listing~\ref{lst:layer} shows the steady-state microcode for one decode step.
+The stream engine runs open-loop ahead of it, and the only coupling is WPB credits.
+
+\begin{lstlisting}[caption={Decode step (per device). $T$ = decode + chunked-prefill tokens.}, label={lst:layer}, mathescape=true]
+issue stream_program(step)                 # prefetch engine runs ahead by ~$\LeadTiles$ tiles
+for l in 0..L-1:
+    vec:   x_n = RMSNorm(x); quantise MXFP8         # T x d
+    big:   [q,k,v] = x_n * W_qkv[l]                # tiles from WPB, (T x 16384)*(16384 x 18432)
+    vec:   RoPE(q,k); KV-append(k,v) -> HBM4 (FP8)
+    signal QKV_DONE
+    parallel over attn array a in 0..3:            # 2 KV heads per array
+        for each sequence s, head h in a:
+            stream K tiles: S = q_h K^T  (G=16 rows)  # online softmax
+            stream V tiles: o_h += P V
+    signal ATT_DONE                                # meanwhile WPB fills
+    big:   x = x + o * W_o[l]
+    vec:   x_n = RMSNorm(x)
+    big:   g,u = x_n * [W_gate, W_up][l]; vec: h = SiLU(g)*u (MXFP8)
+    big:   x = x + h * W_down[l]
+    signal FFN_DONE
+big: logits = RMSNorm(x) * W_lm ; vec: sample -> token ids -> host
+\end{lstlisting}
+
+\section{FFN tiling}
+The gate and up projections ($16384\times53248$ each) are interleaved by N-tile.
+Each 1024-column N-slice of the gate projection is immediately followed by the matching slice of
+the up projection, so the vector unit can apply $\mathrm{SiLU}(g)\odot u$ as soon as both
+arrive.
+For each N-slice:
+\begin{itemize}
+  \item the K dimension (16384) is covered by 16 tile loads;
+  \item partial sums stay in the south-edge FP32 accumulators;
+  \item the intermediate (up to $2B^*\times53248$) is written to activation SRAM as MXFP8, never to
+  HBM.
+\end{itemize}
+The down projection ($53248\times16384$) is processed the same way with 52 K-tiles per N-slice.
+
+\section{GQA mapping across the four attention arrays}
+Each array owns KV heads $\{2a, 2a{+}1\}$.
+For each (sequence, head) pair it:
+\begin{itemize}
+  \item loads the 16 query rows of that head's GQA group into the streaming input buffer;
+  \item walks the sequence's KV blocks, one 256-token K tile then the matching V tile;
+  \item keeps per-row running max and sum;
+  \item writes the normalised output (16$\times$128 BF16) to activation SRAM.
+\end{itemize}
+Sequences of unequal length do not desynchronise the arrays.
+The runtime balances total tokens per array, and each array always serves the same heads for every
+sequence.
+
+\section{Chunked prefill and mixed batching}
+Following Sarathi-Serve~\cite{sarathi}, the runtime splits prompts into chunks and adds chunk tokens
+to decode steps.
+For the big array a prefill token costs nothing extra up to $B^*$, because the weights are being
+streamed anyway.
+For the attention arrays a prefill token costs compute that grows with its position.
+At the design point, the model shows \PfAbsorb prefill tokens per step (\PfAbsorbTps tok/s) can be
+absorbed with at most 5\% decode slowdown.
+The limit is the extra attention time spilling past the WPB, not the big array, which is still
+only \DMixBigUtilPct\% utilised.
+The runtime can trade decode latency for prefill throughput by running larger chunks.
+
+\section{Dedicated prefill}
+\label{sec:ttft}
+For long prompts or bursts, the device can run a prefill-only step.
+\begin{itemize}
+  \item GEMMs are compute-bound on the big array; weights are streamed once per 2K-token chunk.
+  \item Attention is compute-bound on the four arrays.
+  \item The two engines pipeline across chunks.
+\end{itemize}
+Table~\ref{tab:ttft} lists TTFT.
+Up to 32K, GEMM time dominates and TTFT scales linearly.
+Beyond 32K, attention grows quadratically and takes over.
+The optional FP8 mode of the big array halves 128K TTFT, from \TtftOneTwentyEightK\,s to
+\TtftOneTwentyEightKAssist\,s, by balancing attention between the two engines.
+
+\begin{table}[H]
+\centering
+\caption{Dedicated prefill time to first token.}
+\label{tab:ttft}
+\fitinput{generated/tab_ttft.tex}
+\end{table}
+
+% ===========================================================================
+\chapter{Hardware/Software Breakdown}
+% ===========================================================================
+
+\section{Software stack}
+Figure~\ref{fig:sw} shows the stack.
+The design principle is that \emph{all intelligence about ordering lives in software, at compile
+time}, while hardware executes the resulting streams with no runtime decisions.
+
+\begin{figure}[H]
+\centering
+\resizebox{0.9\textwidth}{!}{\input{figs/fig_sw.tex}}
+\caption{Software stack and the hardware/software boundary.}
+\label{fig:sw}
+\end{figure}
+
+\section{Responsibility matrix}
+\begin{small}
+\setlength{\tabcolsep}{4pt}
+\begin{longtable}{p{2.6cm}p{3.4cm}p{2.5cm}p{2.7cm}p{3.6cm}}
+\caption{HW/SW split per function.}\label{tab:hwsw}\\
+\toprule
+Function & Hardware & Firmware & Driver (KMD/UMD) & Runtime / compiler \\
+\midrule
+\endfirsthead
+\toprule
+Function & Hardware & Firmware & Driver (KMD/UMD) & Runtime / compiler \\
+\midrule
+\endhead
+Weight placement & HBF ctrl program path & NAND program, bad-block map & Install API, DMA & Consumption-order layout, striping \\
+Latency hiding & Stream engine, WPB credits, lead pointer & Queue config & -- & Stream program, lead distance \\
+Weight GEMMs & \BigR$^2$ array, MXFP4 unpack, scale units & -- & -- & Tiling, MXFP4 quantisation (offline) \\
+Attention & 4$\times$\AttR$^2$ arrays, online softmax & -- & -- & Head-to-array map, tile order \\
+KV cache & KV DMA, page-table walker & -- & HDM mapping & Paged-KV block manager, eviction \\
+Batching & -- & -- & -- & Continuous batching, chunked prefill \\
+Translation & ATC, ATS/PRI client & -- & SVA bind (PASID), huge pages & Pin hot buffers \\
+Coherence & CXL.cache/mem, bias table & -- & Bias flips & Device-bias for KV \\
+Control & Cmd processor, doorbells, MSI-X & Microcode loader & Queues, interrupts, VFIO & Step descriptors \\
+Sampling & Vector unit top-k/top-p & -- & -- & Sampling params \\
+Reliability & HBM4 ECC, HBF LDPC, read-retry & Refresh, wear, RAS logs & AER reporting & Retry / failover \\
+Power & DVFS, clock gating & Power capping & Telemetry & Batch-size policy \\
+\bottomrule
+\end{longtable}
+\end{small}
+
+\section{Lifecycle}
+\begin{enumerate}
+  \item \textbf{Model install} (rare).
+  \begin{itemize}
+    \item The compiler quantises the weights to MXFP4, tiles them and emits the stream program.
+    \item The runtime writes the weights through the HBF program aperture.
+    \item Firmware programs the NAND in pSLC mode and records the block map.
+  \end{itemize}
+  \item \textbf{Session start.}
+  \begin{itemize}
+    \item The runtime binds a PASID and maps HBM4 for KV.
+    \item It pins the stream program and resolves its addresses to device-physical form.
+  \end{itemize}
+  \item \textbf{Steady state.}
+  For each step the runtime:
+  \begin{itemize}
+    \item picks the batch (decode plus prefill chunks);
+    \item updates the block tables;
+    \item writes one step descriptor and rings the doorbell.
+  \end{itemize}
+  The device replays the stream program, runs 126 layers, samples, and returns token IDs.
+  The CPU does about 20\us of work per step.
+  \item \textbf{Background.}
+  Firmware refreshes HBF blocks as read-disturb counters expire, using the management queue below
+  stream priority.
+\end{enumerate}
+
+\paragraph{Why software changes are minimal.}
+\begin{itemize}
+  \item The device is a PCI function, so existing drivers, containers and VFIO/SR-IOV work
+  unchanged.
+  \item The serving runtime keeps the vLLM programming model: paged KV and continuous batching.
+  \item The new pieces are confined to two places:
+  \begin{itemize}
+    \item a backend that compiles a model into a stream program;
+    \item a KV manager that targets HBM4 HDM.
+  \end{itemize}
+  \item Unified memory means the runtime hands the device pointers rather than staging copies.
+\end{itemize}
+
+% ===========================================================================
+\chapter{Performance Evaluation}
+% ===========================================================================
+
+\section{Design point}
+Table~\ref{tab:designpoint} breaks down one layer at the design point: \BD sequences at 8K context,
+with and without absorbed prefill.
+In both cases decode is HBF-bound.
+The compute chain (\DTBigUs + \DTAttUs + vector\,\us) fits inside the \DTWUs\us stream time,
+except for the \DExposedUs\us of attention that the WPB cannot cover.
+
+\begin{table}[H]
+\centering
+\caption{Per-layer timing at the design point.}
+\label{tab:designpoint}
+\fitinput{generated/tab_designpoint.tex}
+\end{table}
+
+\section{Context and batch sweeps}
+\begin{figure}[H]
+\centering
+\input{figs/fig_plots.tex}
+\caption{(a) Decode throughput at the KV-capacity-limited batch.
+(b) Throughput versus interactivity, with batch size labelled.
+(c) TTFT.
+(d) WPB ablation.}
+\label{fig:plots}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{Decode versus context at $B=B_{max}(\text{ctx})$.}
+\label{tab:ctx}
+\fitinput{generated/tab_ctx.tex}
+\end{table}
+\begin{itemize}
+  \item At or above 8K, per-user speed is constant at \DTpsUser tok/s.
+  Chip throughput falls in proportion to the HBM4-limited batch, because $B\cdot\text{ctx}$ is
+  constant, so attention time is constant too.
+  \item Below 8K, the batch exceeds $B^*$ and the big array becomes the limit.
+  The runtime should cap $B$ near $B^*$ (about 128) and use the spare KV capacity for prefix
+  caching.
+\end{itemize}
+
+\section{Sensitivity to the HBF bandwidth grade}
+The OCP HBF specification defines grades from 0.4 to 3.0\TBs, and it is not yet clear whether
+these are per stack or per package~\cite{srhbf}.
+Table~\ref{tab:hbfgrade} shows how the design responds.
+\begin{itemize}
+  \item Single-stream speed scales linearly with HBF bandwidth at every grade.
+  \item Above about 2\TBs per stack, the design point becomes compute-chain bound, by attention
+  plus GEMM.
+  The arrays are then the bottleneck, and a 2048$\times$1024 big array or a larger WPB would be
+  justified.
+  \item At the lowest grade the system is still functional, but it reaches only 6.7 tok/s per
+  user.
+\end{itemize}
+
+\begin{table}[H]
+\centering
+\caption{Sensitivity to HBF bandwidth per stack (4 stacks, design batch B=\BD at \CtxD).}
+\label{tab:hbfgrade}
+\fitinput{generated/tab_hbfgrade.tex}
+\end{table}
+
+% ===========================================================================
+\chapter{Area and Power}
+% ===========================================================================
+Both estimates are first-order and use the coefficients listed in \texttt{hbf\_model.py}, all of
+them assumed.
+They are meant to show feasibility, not to serve as sign-off numbers.
+
+\begin{table}[H]
+\centering
+\begin{minipage}[t]{0.47\textwidth}\centering
+\caption{Accelerator die area (N3).}
+\label{tab:area}
+\fitinput{generated/tab_area.tex}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.5\textwidth}\centering
+\caption{Package power at the design point.}
+\label{tab:power}
+\fitinput{generated/tab_power.tex}
+\end{minipage}
+\end{table}
+
+\begin{itemize}
+  \item The die is about \DieArea\,mm$^2$, well inside the reticle (about 830\,mm$^2$) and the
+  800\,mm$^2$ budget.
+  The remaining area could take a 1\,GiB WPB or the 2048$\times$1024 array, if the HBF grade
+  justifies them.
+  \item The package draws about \PkgPower\,W, inside the 600--800\,W envelope.
+  \item Memory traffic dominates power, as expected for a bandwidth-bound workload: HBF streaming
+  is the largest single term.
+  The HBF energy per bit is the largest uncertainty in this estimate.
+\end{itemize}
+
+% ===========================================================================
+\chapter{Risks and Open Issues}
+% ===========================================================================
+\begin{enumerate}
+  \item \textbf{HBF parameters.}
+  Read latency, sub-array parallelism and energy per bit are unpublished.
+  The design tolerates up to about 100\us of latency through deeper prefetch lead
+  (Table~\ref{tab:prefetch}).
+  The real hard requirement is at least \OutstandingReads outstanding reads per stack.
+  \item \textbf{Tail latency.}
+  NAND read-retry (soft LDPC decoding) causes occasional slow reads.
+  The WPB absorbs short tails.
+  The stream engine reorders around a slow sub-array, because descriptors are independent within a
+  layer.
+  \item \textbf{Read disturb and thermals.}
+  Section~\ref{sec:disturb} mandates pSLC operation.
+  Hot NAND degrades retention, so the HBF stacks need their own thermal budget and placement on the
+  cooler die edge.
+  \item \textbf{KV capacity.}
+  The \HbmCapTot\,GB of HBM4 limits batch $\times$ context.
+  Long-context serving (128K) runs only 4 sequences per chip.
+  Mitigations: KV offload to host LPDDR5X over CXL.mem, and scale-out.
+  \item \textbf{Dynamic models.}
+  Mixture-of-experts models break the static-stream assumption, because expert selection is known
+  only at runtime.
+  This design targets dense models.
+  An MoE variant would need expert-level prefetch on router output, and HBF latency could no
+  longer be hidden by the same mechanism.
+  \item \textbf{Model updates.}
+  Rewriting 216\,GB of NAND takes minutes and consumes endurance.
+  The 3$\times$ pSLC headroom allows a new model to be installed alongside the old one, with an
+  atomic switch-over.
+\end{enumerate}
+
+% ===========================================================================
+\chapter{Future Work}
+% ===========================================================================
+\begin{itemize}
+  \item \textbf{Speculative decoding}~\cite{specdec}.
+  With $k$ draft tokens the effective $T$ rises toward $B^*$ at no cost in weight bandwidth.
+  The attention $M$ dimension rises from 16 to $16(k{+}1)$, which fills the attention arrays.
+  A resident 8B draft model fits in the spare HBF capacity.
+  \item \textbf{Prefix caching} in the HBM4 capacity freed at short contexts.
+  \item \textbf{Multi-chip scale-out} for models above 1T parameters, with pipeline parallelism
+  over a UCIe or optical die-to-die fabric.
+  \item \textbf{Cycle-level validation} of the stream engine against HBF timing models once vendor
+  data is released.
+\end{itemize}
+
+\appendix
+% ===========================================================================
+\chapter{Assumptions}
+\label{app:assumptions}
+\begin{table}[H]
+\centering
+\caption{Model inputs and their sources.}
+\fitinput{generated/tab_assumptions.tex}
+\end{table}
+
+\chapter{Model Equations}
+\label{app:equations}
+\begin{align*}
+b_w &= 4.25/8 \text{ B/weight},\qquad P_\ell = \text{GEMM params per layer},\qquad W_\ell = P_\ell b_w\\
+t_W &= W_\ell / BW_{HBF,sus} \\
+t_{big} &= P_\ell\, T \,/\, (R\,C\,f\,\eta_{dec}) \\
+t_{att} &= \frac{B\cdot\text{ctx}\cdot k_{kv}}{\min(BW_{HBM,sus},\,R_{att})} + \frac{4\,T_{pf}\,p\,H_q d_h}{P_{att}\,\eta_{att}},\qquad k_{kv}=2H_{kv}d_h\cdot 1\,\text{B} \\
+t_{cover} &= S_{WPB}/BW_{HBF,sus} \\
+t_{layer} &= \max\!\big(t_{big}+t_{att}+t_{vec},\; t_W+\max(0,t_{att}-t_{cover})\big) \\
+t_{step} &= L\,t_{layer} + t_{LM} + t_{sample} \\
+B^* &= R\,C\,f\,\eta_{dec}\,b_w / BW_{HBF,sus} \\
+B_{max}(\text{ctx}) &= \lfloor (C_{HBM}-C_{res}) / (L\,k_{kv}\,\text{ctx}) \rfloor \\
+\text{TTFT}(S) &\approx \max\!\Big(\frac{2LP_\ell S}{P_{big}\eta_{pf}},\ \frac{2LS^2H_qd_h}{P_{att}\eta_{att}}\Big) + \text{pipeline fill}
+\end{align*}
+To regenerate every number, table and plot:
+\begin{lstlisting}
+python3 model/hbf_model.py
+cd tex && pdflatex hbf_accelerator.tex && pdflatex hbf_accelerator.tex
+\end{lstlisting}
+
+\begin{thebibliography}{99}
+\bibitem{llama3} A.~Grattafiori et al., ``The Llama 3 Herd of Models,'' arXiv:2407.21783, 2024.
+\bibitem{ocpmx} Open Compute Project, ``OCP Microscaling Formats (MX) Specification v1.0,'' 2023.
+\bibitem{ocphbf} Open Compute Project, ``OCP HBF (High Bandwidth Flash) Architecture Specification,'' v0.7, 2026.
+\bibitem{srhbf} StorageReview, ``High Bandwidth Flash gets its first open spec: 512GB stacks and up to 3.0TB/s,'' Aug.~2026.
+\bibitem{micronhbm4} Micron Technology, ``Micron HBM4 36GB 12-high: $>$2.8\,TB/s, $>$11\,Gb/s per pin,'' press release, 2025--2026.
+\bibitem{ucie} UCIe Consortium, ``Universal Chiplet Interconnect Express Specification,'' Rev.~2.0, 2024.
+\bibitem{cxl} CXL Consortium, ``Compute Express Link Specification,'' Rev.~3.1, 2023.
+\bibitem{smmu} Arm Ltd., ``Arm System Memory Management Unit Architecture Specification, SMMUv3,'' IHI 0070.
+\bibitem{vllm} W.~Kwon et al., ``Efficient Memory Management for LLM Serving with PagedAttention,'' SOSP 2023.
+\bibitem{sarathi} A.~Agrawal et al., ``Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve,'' OSDI 2024.
+\bibitem{flash} T.~Dao et al., ``FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness,'' NeurIPS 2022.
+\bibitem{specdec} Y.~Leviathan, M.~Kalman, Y.~Matias, ``Fast Inference from Transformers via Speculative Decoding,'' ICML 2023.
+\bibitem{kung} H.~T.~Kung, ``Why Systolic Architectures?'' IEEE Computer, 1982.
+\bibitem{tpu} N.~P.~Jouppi et al., ``In-Datacenter Performance Analysis of a Tensor Processing Unit,'' ISCA 2017.
+\end{thebibliography}
+
+\end{document}
