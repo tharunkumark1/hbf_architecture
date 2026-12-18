@@ -10,6 +10,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -38,12 +42,16 @@ jobs:
           pdflatex -interaction=nonstopmode -halt-on-error hbf_accelerator.tex
           pdflatex -interaction=nonstopmode -halt-on-error hbf_accelerator.tex
 
-      - name: Upload PDF artifact
-        uses: actions/upload-artifact@v4
+      - name: Stage PDF for the website
+        run: |
+          mkdir -p site
+          cp tex/hbf_accelerator.pdf site/hbf_accelerator.pdf
+
+      - name: Upload site files
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
         with:
-          name: hbf_accelerator
-          path: tex/hbf_accelerator.pdf
-          if-no-files-found: error
+          path: site
 
       - name: Attach PDF to GitHub release (version tags only)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -53,3 +61,20 @@ jobs:
           gh release create "$GITHUB_REF_NAME" tex/hbf_accelerator.pdf \
             --title "$GITHUB_REF_NAME" --generate-notes || \
           gh release upload "$GITHUB_REF_NAME" tex/hbf_accelerator.pdf --clobber
+
+  deploy:
+    # Publishes the PDF as a plain, directly viewable file on GitHub Pages:
+    # https://tharunkumark1.github.io/hbf_architecture/hbf_accelerator.pdf
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
